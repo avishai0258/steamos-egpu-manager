@@ -32,11 +32,13 @@ Comes as a **Decky plugin** (Game Mode) and a **Desktop Mode app**, with a one-c
 ## Requirements
 
 - SteamOS 3.7 or newer (tested on 3.9.5).
-- A handheld with USB4 / Thunderbolt (or OCuLink).
+- A handheld with USB4 / Thunderbolt (or OCuLink, see below).
 - An **AMD** graphics card in the dock. NVIDIA isn't supported on SteamOS.
 - The monitor or TV plugged into the **graphics card**, not the handheld.
 - [Decky Loader](https://decky.xyz) for the Game Mode plugin. It's optional: without it you still get automatic Game Mode switching and the Desktop app.
 - A sudo password. If you never set one, open Konsole and run `passwd`.
+
+**OCuLink isn't hot-pluggable.** Connect the eGPU and turn it on *before* you power on the handheld. Game Mode and Desktop Mode then use it as usual, but after you unplug the cable (even with Safe disconnect) the handheld won't see it again until you reboot. Hotplug and Safe disconnect/Connect are for USB4 / Thunderbolt.
 
 ## Install
 
