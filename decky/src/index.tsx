@@ -19,6 +19,19 @@ import { BsGpuCard } from "react-icons/bs";
 type Status = {
   state: "connected" | "removed" | "absent" | "stuck" | "no_driver";
   gpu: { name: string; slot: string; id: string; driver: string | null; link: string | null } | null;
+  pcie: {
+    gpu: string | null;
+    real: string | null;
+    cap: string | null;
+    active: string | null;
+    external: boolean;
+    dock_slot: string | null;
+    tunnel_capped: boolean;
+    cmdline_cap: boolean;
+    degraded: boolean;
+    errors: Record<string, number>;
+    link_errors: boolean;
+  } | null;
   interface: { type: string; label: string; device: string | null; gbps: number | null } | null;
   monitors: { connector: string; name: string }[];
   session: "game" | "desktop" | "none";
@@ -58,6 +71,7 @@ type UpdateInfo = { ok: boolean; current?: string; latest?: string; available?: 
 const updateCheck = callable<[], UpdateInfo>("update_check");
 const doUpdate = callable<[], Result>("update");
 const fixLaunchLoops = callable<[], Result>("fix_launch_loops");
+const fixPcieSpeed = callable<[], Result>("fix_pcie_speed");
 
 let lastPage: Page = "main"; // reopen the panel on the page you left
 
@@ -179,6 +193,17 @@ function Content() {
     else if (fix === "launchloop") {
       await run("Fixing", fixLaunchLoops);
       check();
+    } else if (fix === "pciespeed") {
+      await run("Fixing PCIe speed", fixPcieSpeed);
+      showModal(
+        <ConfirmModal
+          strTitle="Reboot to apply?"
+          strDescription="The amdgpu PCIe cap was added to the boot options (a backup was kept). A reboot is required before the eGPU can run at full PCIe speed."
+          strOKButtonText="Reboot now"
+          strCancelButtonText="Later"
+          onOK={() => reboot()}
+        />,
+      );
     }
     check();
   };
@@ -318,7 +343,7 @@ function Content() {
             <PanelSectionRow key={`${c.id}-${i}`}>
               {c.fix ? (
                 <ButtonItem layout="below" disabled={!!working} description={`${ICON[c.status]} ${c.label}${c.detail ? ` — ${c.detail}` : ""}`} onClick={() => fixAction(c.fix!)}>
-                  {{ install: "Install", authorize: "Approve dock", connect: "Connect", reboot: "Reboot", launchloop: "Fix games" }[c.fix] ?? "Fix"}
+                  {{ install: "Install", authorize: "Approve dock", connect: "Connect", reboot: "Reboot", launchloop: "Fix games", pciespeed: "Fix PCIe speed" }[c.fix] ?? "Fix"}
                 </ButtonItem>
               ) : (
                 <Field description={c.detail || undefined} label={`${ICON[c.status]} ${c.label}`} />
@@ -345,11 +370,28 @@ function Content() {
             </Field>
           </PanelSectionRow>
         )}
-        {st.gpu?.link && (
+        {st.pcie?.real ? (
+          <PanelSectionRow>
+            <Field
+              label="PCIe link"
+              description={
+                st.pcie.link_errors
+                  ? "⚠️ PCIe errors on the link — check the cable / remove adapters or extenders."
+                  : st.pcie.degraded
+                    ? `⚠️ Limited to Gen1${st.pcie.cap ? ` — dock supports ${st.pcie.cap}` : ""}. Open “Check setup” to fix.`
+                    : st.pcie.active
+                      ? `Active: ${st.pcie.active}`
+                      : undefined
+              }
+            >
+              {st.pcie.real}
+            </Field>
+          </PanelSectionRow>
+        ) : st.gpu?.link ? (
           <PanelSectionRow>
             <Field label="PCIe link">{st.gpu.link}</Field>
           </PanelSectionRow>
-        )}
+        ) : null}
         {st.state === "connected" && (
           <PanelSectionRow>
             <Field label="Monitor" description={mons || "Plug the monitor into the graphics card to use it in Game Mode"}>

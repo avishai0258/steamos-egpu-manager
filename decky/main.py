@@ -240,6 +240,9 @@ class Plugin:
     async def fix_launch_loops(self):
         return await self._ctl_user("fix-launch-loops")
 
+    async def fix_pcie_speed(self):
+        return await _ctl_json("fix-pcie-speed")
+
     async def update_check(self):
         return await _ctl_json("update-check")
 

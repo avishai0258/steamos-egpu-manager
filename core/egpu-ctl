@@ -21,12 +21,15 @@ User commands:
   session-env              KEY=VALUE lines for the Game Mode wrapper
   update-check / update     check GitHub for a newer release / download and install it
   fix-launch-loops         repair games stuck in a Launch Options (decky-launch-options) loop
+  fix-pcie-speed           add amdgpu PCIe caps to the boot options so an eGPU behind a USB4
+                           tunnel isn't clamped to Gen1 (writes /etc/default/grub, needs reboot)
   report [works|problem]   hardware report + link to share it on GitHub (saved to ~/egpu-manager-report.md)
   wait-boot                at session start, wait for an eGPU that is still initialising
 
 Privileged (run as root; called through pkexec or by the Decky backend):
   _remove <pci-slot>       remove the eGPU's PCI functions
   _rescan                  rescan the PCI bus
+  _fix-pcie-speed          write the amdgpu PCIe caps to GRUB and rebuild the boot config
   _authorize               approve (enroll) connected USB4 docks
   _install-plugin <dir>    install the built Decky plugin from <dir> and restart Decky
   _setup <dir>             _authorize + _install-plugin (one password prompt)
@@ -295,6 +298,184 @@ def pcie_link(d):
     return f"{cur.replace(' PCIe', '')} x{w}"
 
 
+def _speed_num(s):
+    m = re.match(r"([\d.]+)", (s or "").strip())
+    return float(m.group(1)) if m else 0.0
+
+
+def _link_at(dev, which):
+    """which = 'current' (LnkSta) or 'max' (LnkCap). Returns dict or None."""
+    cur, w = read(f"{dev}/{which}_link_speed"), read(f"{dev}/{which}_link_width")
+    if not cur or not w:
+        return None
+    speed = cur.replace(" PCIe", "").strip()
+    try:
+        width = int(w)
+    except ValueError:
+        return None
+    return {"speed": speed, "width": width, "text": f"{speed} x{width}", "num": _speed_num(speed)}
+
+
+def _parent_pci(dev):
+    """sysfs path of the PCI bridge the device hangs off, or None at the root."""
+    parent = os.path.dirname(os.path.realpath(dev))
+    base = os.path.basename(parent)
+    return f"{SYS_PCI}/{base}" if SLOT_RE.match(base) else None
+
+
+def _pci_chain(d):
+    """Parent bridges from the GPU up to the host, nearest first."""
+    chain, cur, seen = [], d, set()
+    while True:
+        p = _parent_pci(cur)
+        if not p or p in seen or not os.path.isdir(p):
+            break
+        seen.add(p)
+        chain.append(p)
+        cur = p
+    return chain
+
+
+def _aer_correctable(dev):
+    """Correctable PCIe error counters for a port, from sysfs AER. Empty if unavailable."""
+    out = {}
+    for line in (read(f"{dev}/aer_dev_correctable", "") or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def active_pcie_level(d):
+    """The amdgpu PCIe DPM level actually in use (the starred line of pp_dpm_pcie)."""
+    best = None
+    for line in (read(f"{d}/pp_dpm_pcie", "") or "").splitlines():
+        if "*" in line:
+            m = re.search(r"([\d.]+)\s*GT/s,?\s*[xX]\s*(\d+)", line)
+            if m:
+                best = f"{m.group(1)}GT/s x{m.group(2)}"
+    return best
+
+
+def pcie_detail(d):
+    """The real external PCIe link, as opposed to the GPU's internal one.
+
+    A Navi card reports its own node at the full internal link (e.g. 32 GT/s x16)
+    whatever the dock does, so that number is meaningless for an eGPU. The true
+    bottleneck is the first non-AMD upstream port (the dock's downstream port).
+    amdgpu also derives its PCIe cap from the USB4 tunnel port, which advertises a
+    fake Gen1 x1, and then never leaves DPM level 0 under load unless the kernel is
+    told otherwise with amdgpu.pcie_gen_cap / amdgpu.pcie_lane_cap."""
+    gpu_link = _link_at(d, "current")
+    chain = _pci_chain(d)
+    dock_port = None
+    for p in chain:
+        vendor = (read(f"{p}/vendor") or "").lower()
+        if vendor and vendor != "0x1002":  # skip AMD internal Navi bridges
+            dock_port = p
+            break
+    real = _link_at(dock_port, "current") if dock_port else gpu_link
+    cap = _link_at(dock_port, "max") if dock_port else _link_at(d, "max")
+    active = active_pcie_level(d)
+    has_cmdline_cap = "amdgpu.pcie_gen_cap" in (read("/proc/cmdline", "") or "")
+    # A USB4 tunnel port whose LnkCap is Gen1 x1 is what starves amdgpu's DPM.
+    tunnel_capped = False
+    for p in chain:
+        c = _link_at(p, "max")
+        if (read(f"{p}/vendor") or "").lower() == "0x1002" and c and c["num"] <= 2.5 and c["width"] <= 1:
+            tunnel_capped = True
+            break
+    degraded = bool(
+        (real and cap and (real["num"] < cap["num"] or real["width"] < cap["width"]))
+        or (active and active.startswith("2.5") and cap and cap["num"] > 2.5)
+        or (tunnel_capped and not has_cmdline_cap)
+    )
+    # Correctable errors on the dock port mean a bad cable or a USB-C angle adapter/
+    # extender: the link retrains down (often to Gen1) and stays there.
+    errors = _aer_correctable(dock_port) if dock_port else {}
+    link_errors = any(errors.get(k, 0) > 0 for k in ("BadTLP", "RxErr", "BadDLLP"))
+    return {
+        "gpu": gpu_link["text"] if gpu_link else None,   # internal link, always maxed
+        "real": real["text"] if real else None,          # dock downstream port (true link)
+        "cap": cap["text"] if cap else None,              # what that port could reach
+        "active": active,                                 # amdgpu's active DPM level
+        "external": dock_port is not None,
+        "dock_slot": os.path.basename(dock_port) if dock_port else None,
+        "tunnel_capped": tunnel_capped,
+        "cmdline_cap": has_cmdline_cap,
+        "degraded": degraded,
+        "errors": {k: v for k, v in errors.items() if v},  # only non-zero counters
+        "link_errors": link_errors,
+    }
+
+
+# amdgpu PCIe caps: allow Gen1-4 (0x000F001F) and x1-x16 (0x0007003F), so the driver
+# stops clamping to the USB4 tunnel port's fake Gen1 x1.
+GRUB_DEFAULT = "/etc/default/grub"
+GRUB_BACKUP = GRUB_DEFAULT + ".bak-pciecap"
+PCIE_CAP_PARAMS = ["amdgpu.pcie_gen_cap=0x000F001F", "amdgpu.pcie_lane_cap=0x0007003F"]
+
+
+def _grub_add_pcie_caps():
+    """Add the amdgpu PCIe cap params to GRUB_CMDLINE_LINUX_DEFAULT. Returns True if changed."""
+    text = read_raw(GRUB_DEFAULT)
+    if text is None:
+        raise CtlError(f"{GRUB_DEFAULT} not found")
+    if all(p in text for p in PCIE_CAP_PARAMS):
+        return False
+    try:
+        if not os.path.exists(GRUB_BACKUP):
+            shutil.copy2(GRUB_DEFAULT, GRUB_BACKUP)
+        lines = text.splitlines()
+        key = "GRUB_CMDLINE_LINUX_DEFAULT"
+        done = False
+        for i, line in enumerate(lines):
+            m = re.match(rf'^(\s*{key}\s*=\s*)"(.*)"\s*$', line)
+            if not m:
+                continue
+            toks = [t for t in m.group(2).split()
+                    if not t.startswith(("amdgpu.pcie_gen_cap=", "amdgpu.pcie_lane_cap="))]
+            toks += PCIE_CAP_PARAMS
+            lines[i] = f'{m.group(1)}"{" ".join(toks)}"'
+            done = True
+            break
+        if not done:
+            lines.append(f'{key}="{" ".join(PCIE_CAP_PARAMS)}"')
+        with open(GRUB_DEFAULT, "w") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError as e:
+        raise CtlError(f"Can't write {GRUB_DEFAULT}: {e}. The system files may be read-only "
+                       f"(try `sudo steamos-readonly disable`).")
+    return True
+
+
+def _grub_regenerate():
+    """Rebuild the boot config and confirm it picked up the params. Returns the cfg path."""
+    cfgs = ["/efi/EFI/steamos/grub.cfg", "/boot/efi/EFI/steamos/grub.cfg",
+            "/esp/EFI/steamos/grub.cfg", "/boot/grub/grub.cfg"]
+    cfg = next((c for c in cfgs if os.path.exists(c)), None)
+    try:
+        if shutil.which("update-grub"):
+            subprocess.run(["update-grub"], env=SAFE_ENV, check=True, capture_output=True, text=True)
+        elif shutil.which("grub-mkconfig") and cfg:
+            subprocess.run(["grub-mkconfig", "-o", cfg], env=SAFE_ENV, check=True, capture_output=True, text=True)
+        else:
+            raise CtlError("Could not find update-grub or grub-mkconfig")
+    except subprocess.CalledProcessError as e:
+        raise CtlError(f"Rebuilding the boot config failed: {(e.stderr or e.stdout or '').strip()[:200]}")
+    if cfg and "amdgpu.pcie_gen_cap" not in (read_raw(cfg) or ""):
+        raise CtlError("The boot config did not pick up the new options.")
+    return cfg
+
+
+def fix_pcie_speed():
+    if "amdgpu.pcie_gen_cap" in (read("/proc/cmdline", "") or ""):
+        return "PCIe caps are already active. If the link is still Gen1, it may be a hardware/cable limit."
+    priv("_fix-pcie-speed")
+    return (f"Added amdgpu PCIe caps to the boot options (backup: {GRUB_BACKUP}). "
+            f"Reboot to apply, then check the PCIe link again.")
+
+
 def session_type():
     r = user_cmd(["systemctl", "--user", "is-active", "gamescope-session.service"])
     if r.stdout.strip() == "active":
@@ -357,6 +538,7 @@ def status():
         "version": VERSION,
         "state": "absent",
         "gpu": None,
+        "pcie": None,
         "interface": None,
         "monitors": [],
         "session": session_type(),
@@ -377,13 +559,16 @@ def status():
         card, render = drm_nodes(d)
         lost = device_lost(d)
         drv = os.path.basename(os.path.realpath(f"{d}/driver")) if os.path.exists(f"{d}/driver") else None
+        pcie = None if lost else pcie_detail(d)
         st["gpu"] = {
             "name": gpu_name(d),
             "slot": os.path.basename(d),
             "id": f"{(read(f'{d}/vendor') or '')[2:]}:{(read(f'{d}/device') or '')[2:]}",
             "driver": drv,
-            "link": None if lost else pcie_link(d),
+            # the real external link (dock port), not the GPU's internal 32 GT/s x16
+            "link": (pcie["real"] if pcie else None) or (None if lost else pcie_link(d)),
         }
+        st["pcie"] = pcie
         st["interface"] = interface_info(d)
         if lost or pciehp_stuck():
             st["state"] = "stuck"
@@ -416,7 +601,16 @@ def status_text(st):
     if st["interface"]:
         i = st["interface"]
         lines.append(f"Interface: {i['label']}" + (f" - {i['device']}" if i["device"] else ""))
-    if st["gpu"] and st["gpu"]["link"]:
+    p = st.get("pcie")
+    if p and p["real"]:
+        extra = f" (active {p['active']})" if p["active"] else ""
+        lines.append(f"PCIe link: {p['real']}{extra}")
+        if p["degraded"]:
+            cap = f" (dock supports {p['cap']})" if p["cap"] else ""
+            lines.append(f"  WARNING: link limited to Gen1{cap}; run `egpu-ctl fix-pcie-speed` and reboot.")
+        if p["link_errors"]:
+            lines.append("  WARNING: correctable PCIe errors on the link - check the cable / remove adapters.")
+    elif st["gpu"] and st["gpu"]["link"]:
         lines.append(f"PCIe link: {st['gpu']['link']}")
     if st["state"] == "connected":
         mons = ", ".join(f"{m['name']} ({m['connector']})" for m in st["monitors"]) or "none"
@@ -1123,8 +1317,27 @@ def doctor():
                           "Check `journalctl -k | grep amdgpu`. The card may need a newer SteamOS."))
     else:
         out.append(_check("gpu", "ok", name, f"driver: {drv}"))
-        link, mx = pcie_link(d), read(f"{d}/max_link_width")
-        out.append(_check("pcie", "ok" if link else "info", f"PCIe link: {link or 'unknown'}"))
+        p = pcie_detail(d)
+        if p["degraded"]:
+            det = f"Link is {p['real'] or 'Gen1'}"
+            if p["cap"]:
+                det += f", but the dock port supports {p['cap']}"
+            det += (". amdgpu caps PCIe at Gen1 behind the USB4 tunnel, which can cut eGPU fps "
+                    "several-fold. Fix adds amdgpu PCIe caps to the boot options (a backup is kept) "
+                    "and then asks you to reboot.")
+            out.append(_check("pcie", "warn", f"PCIe link limited: {p['real'] or 'Gen1'}", det,
+                              None if p["cmdline_cap"] else "pciespeed"))
+        elif p["real"]:
+            extra = f" · active {p['active']}" if p["active"] else ""
+            out.append(_check("pcie", "ok", f"PCIe link: {p['real']}{extra}"))
+        else:
+            out.append(_check("pcie", "info", "PCIe link: unknown"))
+        if p["link_errors"]:
+            counts = ", ".join(f"{k} {v}" for k, v in p["errors"].items())
+            out.append(_check("pcie_err", "warn", "PCIe link errors — check cable / remove adapters",
+                              f"Correctable errors on the eGPU link ({counts}). A long or bad cable, or a "
+                              "USB-C angle adapter or extender, makes the link retrain down to Gen1. "
+                              "Try a different cable and remove any adapters/extenders."))
         mons = monitors(drm_nodes(d)[0])
         if mons:
             out.append(_check("monitor", "ok", "Monitor: " + ", ".join(m["name"] for m in mons)))
@@ -1366,6 +1579,10 @@ def main_priv(args):
         return install_decky_plugin(src)
     if args[:1] == ["_uninstall-plugin"]:
         return uninstall_decky_plugin()
+    if args[:1] == ["_fix-pcie-speed"]:
+        _grub_add_pcie_caps()
+        _grub_regenerate()
+        return 0
     if args[:1] == ["_rescan"]:
         with open("/sys/bus/pci/rescan", "w") as f:
             f.write("1")
@@ -1469,6 +1686,8 @@ def main(argv):
                 msg = f"Updated to {info['latest']}."
         elif cmd == "fix-launch-loops":
             msg = fix_launch_loops()
+        elif cmd == "fix-pcie-speed":
+            msg = fix_pcie_speed()
         elif cmd == "report":
             r = report(argv[1] if len(argv) > 1 and argv[1] in ("works", "problem") else "works")
             print(json.dumps(r) if as_json else f"{r['title']}\n\n{r['body']}\n\nSaved to {r['file']}\nShare it: {r['url'][:80]}...")
